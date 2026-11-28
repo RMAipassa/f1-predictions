@@ -19,13 +19,18 @@ function nowIso() {
 }
 
 export async function syncSeasonData(seasonYear: number) {
-  db().prepare('insert or ignore into seasons (year) values (?)').run(seasonYear);
-
-  const [races, drivers, constructors] = await Promise.all([
+  const [calendar, driverData, constructorData] = await Promise.allSettled([
     fetchSeasonCalendar(seasonYear),
     fetchSeasonDrivers(seasonYear),
     fetchSeasonConstructors(seasonYear),
   ]);
+  if (calendar.status === 'rejected') throw calendar.reason;
+
+  const races = calendar.value;
+  const drivers = driverData.status === 'fulfilled' ? driverData.value : [];
+  const constructors = constructorData.status === 'fulfilled' ? constructorData.value : [];
+  if (driverData.status === 'rejected') console.warn('[f1] Season drivers could not be refreshed:', driverData.reason);
+  if (constructorData.status === 'rejected') console.warn('[f1] Season constructors could not be refreshed:', constructorData.reason);
 
   const upsertRace = db().prepare(
     `insert into races (season_year, round, name, circuit_name, quali_start, sprint_quali_start, sprint_race_start, race_start)
@@ -53,16 +58,46 @@ export async function syncSeasonData(seasonYear: number) {
      on conflict (constructor_id) do update set name=excluded.name`
   );
 
+  const confirmedRounds = new Set(races.map((race) => race.round));
+  const savedRaces = db().prepare('select round, name, circuit_name, race_start from races where season_year = ?');
+  const moveRoundData = ['race_predictions', 'race_results', 'prediction_unlock_overrides'].map((table) =>
+    db().prepare(`update or ignore ${table} set round = ? where season_year = ? and round = ?`)
+  );
+  const deleteRace = db().prepare('delete from races where season_year = ? and round = ?');
+
   const tx = db().transaction(() => {
+    db().prepare('insert or ignore into seasons (year) values (?)').run(seasonYear);
     for (const r of races) upsertRace.run(r);
     for (const d of drivers) upsertDriver.run(d);
     for (const c of constructors) upsertConstructor.run(c);
+
+    let duplicatesRemoved = 0;
+    for (const stale of savedRaces.all(seasonYear) as Array<Pick<(typeof races)[number],
+      'round' | 'name' | 'circuit_name' | 'race_start'>>) {
+      if (confirmedRounds.has(stale.round) || !stale.race_start || !stale.circuit_name) continue;
+      const matches = races.filter((race) =>
+        race.name === stale.name && race.circuit_name === stale.circuit_name && race.race_start === stale.race_start
+      );
+      if (matches.length !== 1) continue;
+
+      // Move data that only exists on the duplicate. On a conflict, keep the official round's entry.
+      for (const move of moveRoundData) move.run(matches[0].round, seasonYear, stale.round);
+      duplicatesRemoved += deleteRace.run(seasonYear, stale.round).changes;
+    }
+    return duplicatesRemoved;
   });
-  tx();
+  const duplicatesRemoved = tx();
 
   publishEvent('season_data_updated', { seasonYear, at: nowIso() });
 
-  return { races: races.length, drivers: drivers.length, constructors: constructors.length };
+  return {
+    races: races.length,
+    drivers: drivers.length,
+    constructors: constructors.length,
+    duplicatesRemoved,
+    driversUnavailable: driverData.status === 'rejected',
+    constructorsUnavailable: constructorData.status === 'rejected',
+  };
 }
 
 export type ResultSyncIssue = {

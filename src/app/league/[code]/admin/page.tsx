@@ -136,6 +136,9 @@ export default async function LeagueAdminPage({
     races?: string;
     drivers?: string;
     constructors?: string;
+    duplicatesRemoved?: string;
+    driversUnavailable?: string;
+    constructorsUnavailable?: string;
     eligible?: string;
     synced?: string;
     skipped?: string;
@@ -159,10 +162,23 @@ export default async function LeagueAdminPage({
 
   async function syncSeason() {
     'use server';
-    const out = await syncSeasonData(seasonYear);
-    redirect(
-      `/league/${p.code}/admin?sync=season&races=${out.races}&drivers=${out.drivers}&constructors=${out.constructors}`
-    );
+    const { league: freshLeague, member: freshMember, user: freshUser } = await getLeagueByCode(p.code);
+    if (!freshLeague || !freshUser || !freshMember || freshMember.role !== 'owner') return;
+    const out = await syncSeasonData(seasonYear).catch((error) => {
+      console.error('[f1] Manual season sync failed:', error);
+      return null;
+    });
+    if (!out) redirect(`/league/${p.code}/admin?sync=season-error`);
+    const report = new URLSearchParams({
+      sync: 'season',
+      races: String(out.races),
+      drivers: String(out.drivers),
+      constructors: String(out.constructors),
+      duplicatesRemoved: String(out.duplicatesRemoved),
+      driversUnavailable: String(out.driversUnavailable),
+      constructorsUnavailable: String(out.constructorsUnavailable),
+    });
+    redirect(`/league/${p.code}/admin?${report.toString()}`);
   }
 
   async function syncResults(formData: FormData) {
@@ -412,10 +428,14 @@ export default async function LeagueAdminPage({
 
   const shouldVerifySeason = sp.verify === 'season';
   const shouldVerifyRace = sp.verify === 'race';
+  const duplicatesRemoved = Number(sp.duplicatesRemoved ?? 0);
   const syncMessage =
     sp.sync === 'season'
-      ? `Season data synced. Races: ${Number(sp.races ?? 0)}, Drivers: ${Number(sp.drivers ?? 0)}, Constructors: ${Number(sp.constructors ?? 0)}.`
-      : null;
+      ? `Calendar synced: ${Number(sp.races ?? 0)} races.` +
+        (duplicatesRemoved ? ` Duplicate rounds removed: ${duplicatesRemoved}.` : '') +
+        ` Drivers: ${sp.driversUnavailable === 'true' ? 'kept existing data (feed unavailable)' : Number(sp.drivers ?? 0)}.` +
+        ` Constructors: ${sp.constructorsUnavailable === 'true' ? 'kept existing data (feed unavailable)' : Number(sp.constructors ?? 0)}.`
+      : sp.sync === 'season-error' ? 'Could not sync the season calendar. No races were changed.' : null;
 
   const invalidSeasonPredictions = shouldVerifySeason
     ? (() => {

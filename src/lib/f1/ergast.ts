@@ -1,5 +1,6 @@
 type ErgastResponse = {
   MRData?: {
+    total?: string | number;
     RaceTable?: { Races?: any[] };
     DriverTable?: { Drivers?: any[] };
     ConstructorTable?: { Constructors?: any[] };
@@ -41,6 +42,12 @@ async function getJson(path: string): Promise<ErgastResponse> {
 export async function fetchSeasonCalendar(seasonYear: number) {
   const json = await getJson(`/f1/${seasonYear}.json`);
   const races = json.MRData?.RaceTable?.Races ?? [];
+  const rounds = races.map((race) => Number(race.round));
+  if (!races.length || Number(json.MRData?.total ?? races.length) !== races.length ||
+    rounds.some((round) => !Number.isInteger(round) || round < 1) || new Set(rounds).size !== rounds.length) {
+    throw new Error(`F1 API returned an incomplete or invalid calendar for ${seasonYear}`);
+  }
+
   return races.map((r) => {
     const date = r.date as string | undefined;
     const time = r.time as string | undefined;
