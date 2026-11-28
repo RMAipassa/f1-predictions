@@ -9,7 +9,11 @@ declare global {
 
 async function tick() {
   const seasonYear = new Date().getUTCFullYear();
-  await syncSeasonData(seasonYear);
+  try {
+    await syncSeasonData(seasonYear);
+  } catch (error) {
+    console.error('[f1] Season data sync failed; continuing with the saved calendar:', error);
+  }
   await syncCompletedRaceResults(seasonYear);
 }
 
@@ -52,12 +56,10 @@ export async function register() {
 
   maybeStartCloudflared();
 
-  // Run once at startup, then poll.
-  tick().catch(() => {});
-
   const loop = async () => {
-    await tick().catch(() => {});
+    await tick().catch((error) => console.error('[f1] Background sync failed:', error));
     setTimeout(loop, chooseIntervalMs());
   };
-  setTimeout(loop, chooseIntervalMs());
+  // Run once at startup, then poll without overlapping the previous run.
+  void loop();
 }

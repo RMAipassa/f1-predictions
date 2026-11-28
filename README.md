@@ -33,7 +33,7 @@ Note: this repo uses port 3210 by default.
   - Open `league/<CODE>/admin`
   - Click:
     - "Sync season data" (loads races/drivers/constructors)
-    - "Sync completed race results" (fills pole + podium)
+    - "Sync completed race results" (checks recent and missing results, newest first). Select a round to refresh just that weekend.
 
 Optional (automation):
 - Set `CRON_SECRET` in `.env.local`

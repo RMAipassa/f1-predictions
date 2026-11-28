@@ -6,6 +6,12 @@ type ErgastResponse = {
   };
 };
 
+export class F1ApiError extends Error {
+  constructor(public readonly status: number, path: string) {
+    super(`F1 API error ${status} for ${path}`);
+  }
+}
+
 function baseUrls() {
   const primary = (process.env.F1_RESULTS_BASE_URL || 'https://api.jolpi.ca/ergast').replace(/\/$/, '');
   const envFallback = (process.env.F1_RESULTS_FALLBACK_BASE_URL || '').replace(/\/$/, '');
@@ -18,11 +24,14 @@ async function getJson(path: string): Promise<ErgastResponse> {
 
   for (const base of baseUrls()) {
     try {
-      const res = await fetch(`${base}${path}`, { next: { revalidate: 0 } });
-      if (!res.ok) throw new Error(`F1 API error ${res.status} for ${path}`);
+      const res = await fetch(`${base}${path}`, { next: { revalidate: 0 }, signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) throw new F1ApiError(res.status, path);
       return (await res.json()) as ErgastResponse;
     } catch (e) {
-      lastError = e instanceof Error ? e : new Error(String(e));
+      // If neither provider succeeds, retain a rate limit rather than hiding it behind a fallback error.
+      if (!(lastError instanceof F1ApiError && lastError.status === 429)) {
+        lastError = e instanceof Error ? e : new Error(String(e));
+      }
     }
   }
 
@@ -116,7 +125,8 @@ export async function fetchSprintPoleDriverId(seasonYear: number, round: number)
       const q1 = race?.SprintQualifyingResults?.[0] ?? race?.SprintShootoutResults?.[0];
       const driverId = q1?.Driver?.driverId;
       if (driverId) return String(driverId);
-    } catch {
+    } catch (error) {
+      if (error instanceof F1ApiError && error.status === 429) throw error;
       // try next endpoint
     }
   }
@@ -135,7 +145,8 @@ export async function fetchSprintGridPoleDriverId(seasonYear: number, round: num
       const onGridPole = results.find((r: any) => String(r?.grid ?? '') === '1');
       const gridPoleId = onGridPole?.Driver?.driverId;
       if (gridPoleId) return String(gridPoleId);
-    } catch {
+    } catch (error) {
+      if (error instanceof F1ApiError && error.status === 429) throw error;
       // try next endpoint
     }
   }
@@ -154,7 +165,7 @@ type OpenF1SessionResult = {
 };
 
 async function getOpenF1Json<T>(pathWithQuery: string): Promise<T> {
-  const res = await fetch(`https://api.openf1.org/v1${pathWithQuery}`, { next: { revalidate: 0 } });
+  const res = await fetch(`https://api.openf1.org/v1${pathWithQuery}`, { next: { revalidate: 0 }, signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`OpenF1 API error ${res.status} for ${pathWithQuery}`);
   return (await res.json()) as T;
 }
@@ -201,7 +212,8 @@ export async function fetchSprintPodiumDriverIds(seasonYear: number, round: numb
       const p2 = results?.[1]?.Driver?.driverId ? String(results[1].Driver.driverId) : null;
       const p3 = results?.[2]?.Driver?.driverId ? String(results[2].Driver.driverId) : null;
       if (p1 || p2 || p3) return { p1, p2, p3, raw: json };
-    } catch {
+    } catch (error) {
+      if (error instanceof F1ApiError && error.status === 429) throw error;
       // try next endpoint
     }
   }

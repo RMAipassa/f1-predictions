@@ -150,6 +150,12 @@ export default async function LeagueAdminPage({
   if (!member || member.role !== 'owner') return notFound();
 
   const seasonYear = new Date().getUTCFullYear();
+  const now = new Date().toISOString();
+  const startedRounds = db().prepare(
+    `select round, name from races where season_year = ?
+       and (quali_start < ? or sprint_quali_start < ? or sprint_race_start < ? or race_start < ?)
+     order by round desc`
+  ).all(seasonYear, now, now, now, now) as Array<{ round: number; name: string }>;
 
   async function syncSeason() {
     'use server';
@@ -159,11 +165,14 @@ export default async function LeagueAdminPage({
     );
   }
 
-  async function syncResults() {
+  async function syncResults(formData: FormData) {
     'use server';
 
     const { league: freshLeague, member: freshMember, user: freshUser } = await getLeagueByCode(p.code);
     if (!freshLeague || !freshUser || !freshMember || freshMember.role !== 'owner') return;
+    const round = formData.get('round');
+    const targetRound = round ? Number(round) : undefined;
+    if (targetRound !== undefined && (!Number.isInteger(targetRound) || targetRound < 1)) return;
 
     const beforeResults = db()
       .prepare(
@@ -187,7 +196,7 @@ export default async function LeagueAdminPage({
     const beforeByRound = new Map<number, any>();
     for (const r of beforeResults ?? []) beforeByRound.set(Number(r.round), r);
 
-    const out = await syncCompletedRaceResults(seasonYear);
+    const out = await syncCompletedRaceResults(seasonYear, targetRound);
 
     const afterResults = db()
       .prepare(
@@ -240,7 +249,9 @@ export default async function LeagueAdminPage({
     const syncReportPayload = {
       at: new Date().toISOString(),
       eligibleRounds: out.eligibleRounds,
+      toSync: out.toSync,
       skippedDetails: out.skippedDetails,
+      partialDetails: out.partialDetails,
     };
 
     db()
@@ -527,6 +538,15 @@ export default async function LeagueAdminPage({
             </PendingSubmitButton>
           </form>
           <form action={syncResults}>
+            <label className="mb-2 flex flex-col gap-1 text-sm">
+              Results to sync
+              <select name="round" className="field">
+                <option value="">Recent and missing results (newest first)</option>
+                {startedRounds.map(({ round, name }) => (
+                  <option key={round} value={round}>Round {round}: {name}</option>
+                ))}
+              </select>
+            </label>
             <PendingSubmitButton
               className="w-full card-solid p-5 text-left transition-shadow hover:shadow-[0_18px_45px_rgba(16,19,24,0.12)] disabled:opacity-70"
               pendingChildren={

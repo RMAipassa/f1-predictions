@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 import { getLeagueByCode } from '@/lib/league';
 import { db } from '@/lib/db';
+import type { ResultSyncIssue } from '@/lib/f1/sync';
 
 function labelDriver(id: unknown, byId: Map<string, string>) {
   if (!id) return '—';
@@ -93,7 +94,9 @@ export default async function AdminSyncedResultsPage({
   let reportData: {
     at: string;
     eligibleRounds: number[];
-    skippedDetails: Array<{ round: number; reason: 'no_data' | 'fetch_error' }>;
+    toSync?: number;
+    skippedDetails: ResultSyncIssue[];
+    partialDetails?: ResultSyncIssue[];
   } | null = null;
   try {
     if (reportRow?.v) reportData = JSON.parse(String(reportRow.v));
@@ -101,9 +104,11 @@ export default async function AdminSyncedResultsPage({
     reportData = null;
   }
 
-  const skippedReasonLabel: Record<'no_data' | 'fetch_error', string> = {
+  const skippedReasonLabel: Record<ResultSyncIssue['reason'], string> = {
     no_data: 'No published data yet for any ready part of the round',
     fetch_error: 'Fetch/API error while syncing this round',
+    rate_limited: 'Provider rate limit reached. Try again later or select a single round.',
+    save_error: 'Could not save this round’s results',
   };
 
   return (
@@ -171,7 +176,10 @@ export default async function AdminSyncedResultsPage({
             <div className="mb-5 grid gap-3 md:grid-cols-2">
               <div className="card p-4">
                 <div className="font-semibold">Eligible rounds this run</div>
-                <div className="mt-1 text-xs muted">Rounds whose session times had already started</div>
+                <div className="mt-1 text-xs muted">
+                  Rounds whose session times had already started
+                  {reportData.toSync !== undefined ? ` · ${reportData.toSync} queued for refresh` : ''}
+                </div>
                 <div className="mt-3 text-sm">
                   {reportData.eligibleRounds.length === 0 ? (
                     <div className="muted">None.</div>
@@ -182,17 +190,24 @@ export default async function AdminSyncedResultsPage({
               </div>
 
               <div className="card p-4">
-                <div className="font-semibold">Skipped rounds</div>
-                <div className="mt-1 text-xs muted">Why each round was skipped in this sync</div>
+                <div className="font-semibold">Sync issues</div>
+                <div className="mt-1 text-xs muted">Rounds that were skipped or only partly synced</div>
                 <div className="mt-3 grid gap-2 text-sm">
-                  {reportData.skippedDetails.length === 0 ? (
-                    <div className="muted">No skipped rounds.</div>
+                  {reportData.skippedDetails.length === 0 && !reportData.partialDetails?.length ? (
+                    <div className="muted">No skipped rounds or partial failures.</div>
                   ) : (
-                    reportData.skippedDetails.map((s, idx) => (
-                      <div key={`${s.round}:${idx}`}>
-                        <span className="mono">Round {s.round}</span> - {skippedReasonLabel[s.reason]}
-                      </div>
-                    ))
+                    <>
+                      {reportData.skippedDetails.map((s) => (
+                        <div key={`skipped:${s.round}`}>
+                          <span className="mono">Round {s.round}</span> - {skippedReasonLabel[s.reason]}
+                        </div>
+                      ))}
+                      {reportData.partialDetails?.map((s) => (
+                        <div key={`partial:${s.round}`}>
+                          <span className="mono">Round {s.round}</span> - Partly synced. {skippedReasonLabel[s.reason]}
+                        </div>
+                      ))}
+                    </>
                   )}
                 </div>
               </div>
