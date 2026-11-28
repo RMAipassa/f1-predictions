@@ -200,11 +200,13 @@ export default async function AdminSyncedResultsPage({
                       {reportData.skippedDetails.map((s) => (
                         <div key={`skipped:${s.round}`}>
                           <span className="mono">Round {s.round}</span> - {skippedReasonLabel[s.reason]}
+                          {s.detail && <div className="text-xs muted">{s.detail}</div>}
                         </div>
                       ))}
                       {reportData.partialDetails?.map((s) => (
                         <div key={`partial:${s.round}`}>
                           <span className="mono">Round {s.round}</span> - Partly synced. {skippedReasonLabel[s.reason]}
+                          {s.detail && <div className="text-xs muted">{s.detail}</div>}
                         </div>
                       ))}
                     </>

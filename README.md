@@ -61,6 +61,7 @@ Key paths:
 
 Data source:
 - Default: `https://api.jolpi.ca/ergast` (Ergast-compatible)
+- If the primary feed is unavailable or missing a GP qualifying or race classification, results sync checks ESPN for a completed session.
 
 ## Learn More
 

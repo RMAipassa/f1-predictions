@@ -11,6 +11,7 @@ import {
   fetchSprintPodiumDriverIds,
   fetchSprintPoleDriverId,
 } from '@/lib/f1/ergast';
+import { fetchEspnSessions, getEspnClassification } from '@/lib/f1/espn';
 import { publishEvent } from '@/lib/events';
 
 function nowIso() {
@@ -64,7 +65,13 @@ export async function syncSeasonData(seasonYear: number) {
   return { races: races.length, drivers: drivers.length, constructors: constructors.length };
 }
 
-export type ResultSyncIssue = { round: number; reason: 'no_data' | 'fetch_error' | 'rate_limited' | 'save_error' };
+export type ResultSyncIssue = {
+  round: number;
+  reason: 'no_data' | 'fetch_error' | 'rate_limited' | 'save_error';
+  detail?: string;
+};
+
+type Podium = { p1: string | null; p2: string | null; p3: string | null; raw: unknown };
 
 export async function syncCompletedRaceResults(seasonYear: number, targetRound?: number) {
   const nowTs = Date.now();
@@ -90,8 +97,14 @@ export async function syncCompletedRaceResults(seasonYear: number, targetRound?:
     existingByRound.set(Number(r.round), r);
   }
 
+  const drivers = db().prepare('select driver_id, given_name, family_name, permanent_number from drivers').all() as Array<{
+    driver_id: string;
+    given_name: string | null;
+    family_name: string | null;
+    permanent_number: string | null;
+  }>;
   const driverIdByPermanentNumber = new Map<string, string>();
-  for (const d of db().prepare('select driver_id, permanent_number from drivers').all() as any[]) {
+  for (const d of drivers) {
     const num = d?.permanent_number ? String(d.permanent_number).trim() : '';
     const driverId = d?.driver_id ? String(d.driver_id).trim() : '';
     if (num && driverId) driverIdByPermanentNumber.set(num, driverId);
@@ -159,40 +172,84 @@ export async function syncCompletedRaceResults(seasonYear: number, targetRound?:
   let changed = 0;
   const skippedDetails: ResultSyncIssue[] = [];
   const partialDetails: ResultSyncIssue[] = [];
+  let espnSessions: ReturnType<typeof fetchEspnSessions> | undefined;
   let rateLimited = false;
   for (const r of toSync) {
     const round = Number(r.round);
-    if (rateLimited) {
-      skipped++;
-      skippedDetails.push({ round, reason: 'rate_limited' });
-      continue;
-    }
 
     try {
       const prev = existingByRound.get(round);
       const { hasSprintWeekend, racePoleReady, racePodiumReady, sprintPoleReady, sprintPodiumReady } = r;
 
-      let fetchFailed = false;
-      async function fetchResult<T>(load: () => Promise<T>) {
-        if (rateLimited) return null;
-        try {
-          return await load();
-        } catch (error) {
-          fetchFailed = true;
-          rateLimited = error instanceof F1ApiError && error.status === 429;
-          console.warn(`[f1] Results fetch failed for ${seasonYear} round ${round}:`, error);
-          return null;
-        }
+      const issues: ResultSyncIssue[] = [];
+      let usedEspn = false;
+      async function espnClassification(kind: 'Qual' | 'Race', scheduledStart: string | null) {
+        espnSessions ??= fetchEspnSessions(seasonYear);
+        const classification = getEspnClassification(await espnSessions, kind, scheduledStart, drivers);
+        if (classification) usedEspn = true;
+        return classification;
       }
 
-      const pole = racePoleReady ? await fetchResult(() => fetchQualifyingPoleDriverId(seasonYear, round)) : null;
-      const racePodium = racePodiumReady ? await fetchResult(() => fetchRacePodiumDriverIds(seasonYear, round)) : null;
+      async function fetchResult<T>(
+        session: string,
+        load: () => Promise<T>,
+        fallback?: () => Promise<T | null>,
+        complete: (value: T) => boolean = Boolean
+      ) {
+        let value: T | null = null;
+        let issue: ResultSyncIssue | undefined;
+        if (rateLimited) {
+          issue = { round, reason: 'rate_limited', detail: `${session}: primary provider returned HTTP 429` };
+        } else {
+          try {
+            value = await load();
+            if (complete(value)) return value;
+          } catch (error) {
+            rateLimited = error instanceof F1ApiError && error.status === 429;
+            issue = {
+              round,
+              reason: rateLimited ? 'rate_limited' : 'fetch_error',
+              detail: `${session}: ${error instanceof F1ApiError ? `primary provider returned HTTP ${error.status}` : 'request failed'}`,
+            };
+            console.warn(`[f1] Results fetch failed for ${seasonYear} round ${round}:`, error);
+          }
+        }
+
+        if (fallback) {
+          try {
+            const backup = await fallback();
+            if (backup !== null && complete(backup)) return backup;
+          } catch (error) {
+            issue ??= { round, reason: 'fetch_error', detail: `${session}: ESPN fallback unavailable` };
+            console.warn(`[f1] ESPN fallback failed for ${seasonYear} round ${round}:`, error);
+          }
+        }
+        if (issue) issues.push(issue);
+        return value;
+      }
+
+      const pole = racePoleReady ? await fetchResult(
+        'Qualifying',
+        () => fetchQualifyingPoleDriverId(seasonYear, round),
+        async () => (await espnClassification('Qual', r.quali_start))?.ids[0] ?? null
+      ) : null;
+      const racePodium = racePodiumReady ? await fetchResult<Podium>(
+        'Race',
+        () => fetchRacePodiumDriverIds(seasonYear, round),
+        async () => {
+          const backup = await espnClassification('Race', r.race_start);
+          if (!backup) return null;
+          const [p1, p2, p3] = backup.ids;
+          return { p1, p2, p3, raw: backup.raw };
+        },
+        (result) => Boolean(result.p1 && result.p2 && result.p3)
+      ) : null;
       let sprintPole: string | null = null;
       if (sprintPoleReady) {
-        sprintPole = await fetchResult(() => fetchSprintPoleDriverId(seasonYear, round));
+        sprintPole = await fetchResult('Sprint qualifying', () => fetchSprintPoleDriverId(seasonYear, round));
 
         if (!sprintPole) {
-          const openF1Number = await fetchResult(() => fetchOpenF1SprintQualiPoleDriverNumber(
+          const openF1Number = await fetchResult('Sprint qualifying', () => fetchOpenF1SprintQualiPoleDriverNumber(
             seasonYear,
             r.sprint_quali_start ? String(r.sprint_quali_start) : null
           ));
@@ -200,17 +257,17 @@ export async function syncCompletedRaceResults(seasonYear: number, targetRound?:
         }
 
         if (!sprintPole && r.sprintStarted) {
-          sprintPole = await fetchResult(() => fetchSprintGridPoleDriverId(seasonYear, round));
+          sprintPole = await fetchResult('Sprint grid', () => fetchSprintGridPoleDriverId(seasonYear, round));
         }
       }
-      const sprintPodium = sprintPodiumReady ? await fetchResult(() => fetchSprintPodiumDriverIds(seasonYear, round)) : null;
+      const sprintPodium = sprintPodiumReady ? await fetchResult('Sprint', () => fetchSprintPodiumDriverIds(seasonYear, round)) : null;
 
       const hasFetchedData = pole || racePodium?.p1 || racePodium?.p2 || racePodium?.p3 ||
         sprintPole || sprintPodium?.p1 || sprintPodium?.p2 || sprintPodium?.p3;
-      const fetchIssue = rateLimited ? 'rate_limited' : 'fetch_error';
+      const fetchIssue = issues.find((issue) => issue.reason === 'rate_limited') ?? issues[0];
       if (!hasFetchedData) {
         skipped++;
-        skippedDetails.push({ round, reason: fetchFailed ? fetchIssue : 'no_data' });
+        skippedDetails.push(fetchIssue ?? { round, reason: 'no_data' });
         continue;
       }
 
@@ -233,7 +290,7 @@ export async function syncCompletedRaceResults(seasonYear: number, targetRound?:
         sprint_p3_driver_id: hasSprintWeekend
           ? sprintPodium?.p3 ?? (prev?.sprint_p3_driver_id ? String(prev.sprint_p3_driver_id) : null)
           : null,
-        source: 'ergast-compatible',
+        source: usedEspn ? 'espn-fallback' : 'ergast-compatible',
         fetched_at: nowIso(),
         raw_json: JSON.stringify({ race: racePodium?.raw ?? null, sprint: sprintPodium?.raw ?? null }),
       };
@@ -255,7 +312,7 @@ export async function syncCompletedRaceResults(seasonYear: number, targetRound?:
         changed++;
       }
       synced++;
-      if (fetchFailed) partialDetails.push({ round, reason: fetchIssue });
+      if (fetchIssue) partialDetails.push(fetchIssue);
     } catch (error) {
       console.error(`[f1] Could not save results for ${seasonYear} round ${round}:`, error);
       skipped++;
